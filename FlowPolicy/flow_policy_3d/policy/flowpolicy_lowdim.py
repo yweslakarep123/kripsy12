@@ -180,6 +180,8 @@ class FlowPolicyLowdim(BasePolicy):
                 generator=generator,
             )
         z = noise.detach().clone()
+        record_stages = bool(getattr(self, "record_action_stages", False))
+        stage_norm = [z[..., :Da].detach().clone()] if record_stages else None
 
         sde = ConsistencyFM(
             "gaussian",
@@ -212,13 +214,24 @@ class FlowPolicyLowdim(BasePolicy):
                     generator=generator,
                 )
                 z = z.detach().clone() + pred_sigma * dt + inc
+            if stage_norm is not None:
+                stage_norm.append(z[..., :Da].detach().clone())
         z[cond_mask] = cond_data[cond_mask].to(dtype=z.dtype)
         naction_pred = z[..., :Da]
+        if stage_norm is not None and stage_norm:
+            stage_norm[-1] = naction_pred.detach().clone()
         action_pred = self.normalizer["action"].unnormalize(naction_pred)
         start = To - 1
         end = start + self.n_action_steps
         action = action_pred[:, start:end]
-        return {"action": action, "action_pred": action_pred}
+        result = {"action": action, "action_pred": action_pred}
+        if stage_norm is not None:
+            unnorm_stages = [
+                self.normalizer["action"].unnormalize(stage)[0].detach()
+                for stage in stage_norm
+            ]
+            result["action_stages"] = torch.stack(unnorm_stages, dim=0)
+        return result
 
     def set_normalizer(self, normalizer: LinearNormalizer):
         self.normalizer.load_state_dict(normalizer.state_dict())

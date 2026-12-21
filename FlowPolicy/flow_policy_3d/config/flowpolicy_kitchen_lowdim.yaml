@@ -16,10 +16,10 @@ policy:
   use_up_condition: true
   diffusion_step_embed_dim: 128
   down_dims:
-    - 256
     - 512
     - 1024
-  encoder_output_dim: 64
+    - 2048
+  encoder_output_dim: 128
   horizon: ${horizon}
   kernel_size: 5
   n_action_steps: ${n_action_steps}

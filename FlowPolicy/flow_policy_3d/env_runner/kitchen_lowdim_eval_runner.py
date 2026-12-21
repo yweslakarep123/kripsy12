@@ -9,7 +9,20 @@ import numpy as np
 import torch
 import tqdm
 
-from flow_policy_3d.common.multistage_metrics import compute_multistage_metrics
+from flow_policy_3d.common.multistage_metrics import (
+    K_MAX,
+    build_latency_notation,
+    build_timing_methodology,
+    clip_episode_to_p4,
+    compute_multistage_metrics,
+    dual_per_task_stats,
+    compose_stage_frames,
+    notation_summary,
+    restore_rng_state,
+    save_rng_state,
+    subsample_action_stages,
+    timing_sample_stats,
+)
 from flow_policy_3d.common.pytorch_util import dict_apply
 from flow_policy_3d.env.kitchen.base import KitchenBase
 from flow_policy_3d.env.kitchen.kitchen_lowdim_wrapper import KitchenLowdimWrapper
@@ -162,10 +175,19 @@ def _close_env(env: MultiStepWrapper):
 ALL_TASKS = list(KitchenBase.ALL_TASKS)
 KITCHEN_4_SUBGOALS = ["microwave", "kettle", "bottom burner", "light switch"]
 TASK_NOTE = (
-    "Tasks can complete in any order; all 7 must finish for full episode success. "
+    "Tasks can complete in any order. Scoring ceiling is p4 "
+    "(first 4 completions). Primary per-task metric is the frequency of "
+    "completion in the first 4 completions with n = n_episodes "
+    "(leftover after k>=4 counts as 0). "
+    "success_rate_p4_eligible uses n = S+F (p4-eligible) as a within-model "
+    "diagnostic only and must not be compared across models. "
     "Task/episode duration is simulation/video time: (env_steps / fps) * 1000 ms, "
     "from the previous task completion (or episode start) until that task completes. "
-    "Inference latency remains wall-clock GPU time per predict_action."
+    "Raw inference_latency is wall-clock GPU time per predict_action. "
+    "Fair FP vs DP timing uses latency_per_executed_action_ms = L / H_exec "
+    "(H_exec = executed action chunk length), "
+    "total_inference_compute_ms = sum(L_i) per episode, "
+    "and f_control_hz = fps_eff / H_exec."
 )
 
 
@@ -392,6 +414,7 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
         tqdm_interval_sec: float = 5.0,
         dataset_dir: Optional[str] = None,
         save_trajectory_logs: bool = True,
+        inference_warmup_calls: int = 10,
     ):
         super().__init__(output_dir)
         self.n_episodes = n_episodes
@@ -406,6 +429,7 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
         self.crf = crf
         self.render_hw = render_hw
         self.save_trajectory_logs = save_trajectory_logs
+        self.inference_warmup_calls = int(inference_warmup_calls)
 
         self.init_qpos = None
         self.init_qvel = None
@@ -510,12 +534,88 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
 
         return env, video_path
 
-    def _make_env(self, episode_idx: int, enable_render: bool):
-        return self._configure_env(self._create_env(), episode_idx, enable_render)
+    def _end_effector_points(
+        self, kitchen_env: Any, joint_actions: np.ndarray
+    ) -> Optional[np.ndarray]:
+        """Map a horizon of absolute 9-DoF actions to end-effector positions."""
+        sim = getattr(kitchen_env, "sim", None)
+        if sim is None:
+            return None
+        try:
+            site_id = sim.model.site_name2id("end_effector")
+        except Exception:
+            return None
+        actions = np.asarray(joint_actions, dtype=np.float64)
+        if actions.ndim != 2 or actions.shape[1] < 9:
+            return None
+        qpos = np.array(sim.data.qpos, copy=True)
+        qvel = np.array(sim.data.qvel, copy=True)
+        points = np.zeros((actions.shape[0], 3), dtype=np.float64)
+        try:
+            for i, act in enumerate(actions):
+                q = np.array(qpos, copy=True)
+                q[:9] = act[:9]
+                kitchen_env.set_state(q, qvel)
+                points[i] = np.array(sim.data.site_xpos[site_id], copy=True)
+        finally:
+            kitchen_env.set_state(qpos, qvel)
+        return points
+
+    def _write_noise_to_action_frames(
+        self, env: MultiStepWrapper, stages: np.ndarray
+    ) -> None:
+        """Hold the robot and write frames of the prediction collapsing to an action."""
+        video = env.env
+        if not isinstance(video, VideoRecordingWrapper) or video.file_path is None:
+            return
+        stages_arr = np.asarray(stages, dtype=np.float64)
+        if stages_arr.ndim == 4:
+            stages_arr = stages_arr[:, 0]
+        if stages_arr.ndim != 3 or stages_arr.shape[0] == 0:
+            return
+        lowdim = video.env
+        kitchen = getattr(lowdim, "env", None)
+        if kitchen is None or not hasattr(lowdim, "render"):
+            return
+        chosen = subsample_action_stages(stages_arr.shape[0])
+        world_points = []
+        for index in chosen:
+            points = self._end_effector_points(kitchen, stages_arr[index])
+            if points is None:
+                return
+            world_points.append(points)
+        base = np.asarray(lowdim.render(mode="rgb_array"))
+        if base.dtype != np.uint8 or base.ndim != 3:
+            return
+        frames = compose_stage_frames(base, world_points)
+        if not video.video_recoder.is_ready():
+            video.video_recoder.start(video.file_path)
+        for frame in frames:
+            video.video_recoder.write_frame(frame)
 
     def _sync_device(self, device: torch.device):
         if device.type == "cuda":
             torch.cuda.synchronize(device)
+
+    def _warmup_policy(self, policy: BaseLowdimPolicy, env: MultiStepWrapper) -> None:
+        n_warmup = max(int(self.inference_warmup_calls), 0)
+        if n_warmup <= 0:
+            return
+        setattr(policy, "record_action_stages", False)
+        rng_state = save_rng_state()
+        obs = env.reset()
+        device = policy.device
+        for _ in range(n_warmup):
+            np_obs_dict = {"obs": obs.astype(np.float32)[None, ...]}
+            obs_dict = dict_apply(
+                np_obs_dict, lambda x: torch.from_numpy(x).to(device=device)
+            )
+            self._sync_device(device)
+            with torch.no_grad():
+                policy.predict_action(obs_dict)
+            self._sync_device(device)
+        restore_rng_state(rng_state)
+        policy.reset()
 
     def _save_trajectory_log(
         self,
@@ -850,7 +950,11 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
         obs = env.reset()
         policy.reset()
 
+        t_awal_ms: List[float] = []
+        t_akhir_ms: List[float] = []
         inference_latencies_ms: List[float] = []
+        latency_per_executed_action_ms: List[float] = []
+        executed_horizons: List[int] = []
         completion_order: List[str] = []
         task_durations_ms: Dict[str, float] = {}
         prev_completed: Set[str] = set()
@@ -879,17 +983,36 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
                 np_obs_dict, lambda x: torch.from_numpy(x).to(device=device)
             )
 
+            setattr(policy, "record_action_stages", bool(enable_render))
             self._sync_device(device)
-            t0 = time.perf_counter()
+            t_awal = time.perf_counter() * 1000.0
             with torch.no_grad():
                 action_dict = policy.predict_action(obs_dict)
             self._sync_device(device)
-            inference_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            t_akhir = time.perf_counter() * 1000.0
+            setattr(policy, "record_action_stages", False)
+            # Persamaan (1): ell_{e,k} = t_akhir,e,k - t_awal,e,k
+            latency_ms = t_akhir - t_awal
+            t_awal_ms.append(t_awal)
+            t_akhir_ms.append(t_akhir)
+            inference_latencies_ms.append(latency_ms)
 
             np_action_dict = dict_apply(
                 action_dict, lambda x: x.detach().to("cpu").numpy()
             )
+            action_stages = np_action_dict.pop("action_stages", None)
+            if enable_render and action_stages is not None:
+                self._write_noise_to_action_frames(env, action_stages)
             action = np_action_dict["action"][0]
+            h_exec = int(action.shape[0])
+            if h_exec <= 0:
+                raise RuntimeError(
+                    "predict_action returned an empty executed action chunk "
+                    f"(shape={getattr(action, 'shape', None)})"
+                )
+            executed_horizons.append(h_exec)
+            # Persamaan (4): lambda_{e,k} = ell_{e,k} / T_a
+            latency_per_executed_action_ms.append(float(latency_ms / h_exec))
 
             if traj is not None:
                 traj["policy_obs"].append(np_obs_dict["obs"][0].copy())
@@ -908,7 +1031,7 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
             obs, reward, done, info = env.step(action)
             done = bool(done)
             past_action = np_action_dict["action"]
-            steps_advanced = int(action.shape[0])
+            steps_advanced = h_exec
             env_step = prev_env_step + steps_advanced
             pbar.update(steps_advanced)
 
@@ -984,6 +1107,16 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
         completed_tasks = sorted(prev_completed)
         all_7_success = len(prev_completed) == len(ALL_TASKS)
 
+        n_replans = len(inference_latencies_ms)
+        total_inference_compute_ms = float(np.sum(inference_latencies_ms)) if n_replans else 0.0
+        # H_exec is constant per policy; use the mode of observed chunk lengths.
+        if executed_horizons:
+            h_exec_ep = int(max(set(executed_horizons), key=executed_horizons.count))
+            f_control_hz = float(video_fps / h_exec_ep) if h_exec_ep > 0 else None
+        else:
+            h_exec_ep = 0
+            f_control_hz = None
+
         result: Dict[str, Any] = {
             "episode_idx": episode_idx,
             "init_idx": init_idx,
@@ -993,7 +1126,15 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
             "video_path": os.path.relpath(str(video_path), self.output_dir)
             if video_path is not None
             else None,
+            "t_awal_ms": t_awal_ms,
+            "t_akhir_ms": t_akhir_ms,
             "inference_latencies_ms": inference_latencies_ms,
+            "latency_per_executed_action_ms": latency_per_executed_action_ms,
+            "executed_horizons": executed_horizons,
+            "n_replans": n_replans,
+            "h_exec": h_exec_ep,
+            "total_inference_compute_ms": total_inference_compute_ms,
+            "f_control_hz": f_control_hz,
             "episode_duration_ms": episode_duration_ms,
             "task_durations_ms": task_durations_ms,
         }
@@ -1036,12 +1177,13 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
 
     def run(self, policy: BaseLowdimPolicy) -> Dict[str, Any]:
         episode_records: List[Dict[str, Any]] = []
-        all_inference_latencies_ms: List[float] = []
+        notation_episodes: List[Dict[str, Any]] = []
+        all_executed_horizons: List[int] = []
+        all_f_control_hz: List[float] = []
         all_episode_durations_ms: List[float] = []
         all_task_durations_ms: List[float] = []
         task_duration_by_name: Dict[str, List[float]] = {t: [] for t in ALL_TASKS}
-        per_task_success: Dict[str, List[int]] = {t: [] for t in ALL_TASKS}
-        all_7_success_flags: List[int] = []
+        p4_success_flags: List[int] = []
         completion_positions: Dict[str, List[int]] = {t: [] for t in ALL_TASKS}
 
         env = self._create_env()
@@ -1050,6 +1192,8 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
         open('/home/daffa/Documents/experiment/.cursor/debug-374ef1.log','a').write(_json.dumps({"sessionId":"374ef1","runId":"post-fix","hypothesisId":"C","location":"kitchen_lowdim_eval_runner.py:run","message":"shared env created","data":{"fd_count":len(_os.listdir('/proc/self/fd'))},"timestamp":int(_time.time()*1000)})+'\n')
         #endregion
         try:
+            env, _ = self._configure_env(env, 0, enable_render=False)
+            self._warmup_policy(policy, env)
             for episode_idx in range(self.n_episodes):
                 enable_render = episode_idx < self.n_episodes_vis
                 record = self._run_single_episode(
@@ -1074,6 +1218,16 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
                         },
                     )
 
+                mean_latency = (
+                    float(np.mean(record["inference_latencies_ms"]))
+                    if record["inference_latencies_ms"]
+                    else None
+                )
+                mean_latency_per_action = (
+                    float(np.mean(record["latency_per_executed_action_ms"]))
+                    if record["latency_per_executed_action_ms"]
+                    else None
+                )
                 episode_records.append(
                     {
                         "episode_idx": record["episode_idx"],
@@ -1087,25 +1241,42 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
                         "trajectory_log_path": trajectory_log_path,
                         "episode_duration_ms": record["episode_duration_ms"],
                         "task_durations_ms": record["task_durations_ms"],
-                        "mean_inference_latency_ms": float(
-                            np.mean(record["inference_latencies_ms"])
-                        )
-                        if record["inference_latencies_ms"]
-                        else None,
+                        "mean_inference_latency_ms": mean_latency,
+                        "mean_latency_per_executed_action_ms": mean_latency_per_action,
+                        "n_replans": record["n_replans"],
+                        "h_exec": record["h_exec"],
+                        "total_inference_compute_ms": record[
+                            "total_inference_compute_ms"
+                        ],
+                        "f_control_hz": record["f_control_hz"],
                     }
                 )
 
-                all_inference_latencies_ms.extend(record["inference_latencies_ms"])
+                notation_episodes.append(
+                    {
+                        "episode_idx": int(record["episode_idx"]),
+                        "t_awal_ms": record["t_awal_ms"],
+                        "t_akhir_ms": record["t_akhir_ms"],
+                        "ell_ms": record["inference_latencies_ms"],
+                        "lambda_ms": record["latency_per_executed_action_ms"],
+                    }
+                )
+                all_executed_horizons.extend(record["executed_horizons"])
+                if record["f_control_hz"] is not None:
+                    all_f_control_hz.append(float(record["f_control_hz"]))
                 all_episode_durations_ms.append(record["episode_duration_ms"])
-                all_7_success_flags.append(1 if record["all_7_success"] else 0)
+                scored, k4, flags = clip_episode_to_p4(
+                    record["completion_order"], ALL_TASKS, k_max=K_MAX
+                )
+                p4_success_flags.append(1 if k4 >= K_MAX else 0)
 
-                for task_name in ALL_TASKS:
-                    per_task_success[task_name].append(task_success[task_name])
-
-                for pos, task_name in enumerate(record["completion_order"]):
+                for pos, task_name in enumerate(scored):
                     completion_positions[task_name].append(pos)
 
+                scored_set = set(scored)
                 for task_name, duration_ms in record["task_durations_ms"].items():
+                    if task_name not in scored_set:
+                        continue
                     all_task_durations_ms.append(duration_ms)
                     task_duration_by_name[task_name].append(duration_ms)
         finally:
@@ -1114,14 +1285,9 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
             except Exception:
                 pass
 
-        success_rate = {}
-        for task_name in ALL_TASKS:
-            success_rate[task_name] = _compute_mean_std(
-                [float(x) for x in per_task_success[task_name]]
-            )
-        success_rate["all_7_tasks"] = _compute_mean_std(
-            [float(x) for x in all_7_success_flags]
-        )
+        primary, eligible, p4 = dual_per_task_stats(episode_records, ALL_TASKS)
+        success_rate = dict(primary)
+        success_rate["p4_success"] = p4
 
         task_duration_stats = {"overall": _compute_mean_std(all_task_durations_ms)}
         for task_name in ALL_TASKS:
@@ -1138,17 +1304,29 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
             }
 
         multistage_all_7 = compute_multistage_metrics(
-            episode_records, sub_goals=ALL_TASKS
+            episode_records, sub_goals=ALL_TASKS, num_sub_goals=K_MAX
         )
         multistage_4 = compute_multistage_metrics(
             episode_records, sub_goals=KITCHEN_4_SUBGOALS, num_sub_goals=4
         )
+
+        notation_trace = build_latency_notation(
+            notation_episodes, all_executed_horizons
+        )
+        self.notation_trace = notation_trace
+        bar_ell_e = [
+            float(v) for v in notation_trace["bar_ell_e"] if np.isfinite(v)
+        ]
+        bar_lambda_e = [
+            float(v) for v in notation_trace["bar_lambda_e"] if np.isfinite(v)
+        ]
 
         return {
             "n_episodes": self.n_episodes,
             "tasks": ALL_TASKS,
             "task_note": TASK_NOTE,
             "success_rate": success_rate,
+            "success_rate_p4_eligible": eligible,
             "multistage_metrics": {
                 "all_7_tasks": {
                     "px": multistage_all_7["px"],
@@ -1166,10 +1344,20 @@ class KitchenLowdimEvalRunner(BaseLowdimRunner):
                 },
             },
             "timing_ms": {
-                "inference_latency": _compute_mean_std(all_inference_latencies_ms),
+                "inference_latency": timing_sample_stats(bar_ell_e),
+                "latency_per_executed_action": timing_sample_stats(bar_lambda_e),
+                "total_inference_compute": timing_sample_stats(
+                    [float(v) for v in notation_trace["S_e"]]
+                ),
+                "f_control_hz": _compute_mean_std(all_f_control_hz),
                 "episode_duration": _compute_mean_std(all_episode_durations_ms),
                 "task_duration": task_duration_stats,
             },
+            "timing_methodology": build_timing_methodology(
+                warmup_calls_discarded=max(int(self.inference_warmup_calls), 0),
+                n_timed_calls=int(notation_trace["ell_ms"].size),
+            ),
+            "notation": notation_summary(notation_trace),
             "completion_order_stats": completion_order_stats,
             "episodes": episode_records,
         }
